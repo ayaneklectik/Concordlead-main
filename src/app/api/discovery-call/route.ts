@@ -1,6 +1,8 @@
-const GOOGLE_SHEETS_WEBHOOK_URL =
-  "https://script.google.com/macros/s/AKfycbyjepvTNgjG82-Tj5gDNe1mWjq_f-l25qJMkHVI-QUu0aEX_iwXILpav_eug-TY9ctr/exec";
+const GOOGLE_SHEETS_WEBHOOK_URL = process.env.GOOGLE_SHEETS_WEBHOOK_URL;
 const NOTIFICATION_EMAIL = "concordleads2026@gmail.com";
+const MAX_BODY_BYTES = 16 * 1024;
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const RATE_LIMIT_MAX_REQUESTS = 5;
 
 const fields = [
   "fullName",
@@ -17,6 +19,39 @@ const fields = [
 
 type DiscoveryCallField = (typeof fields)[number];
 type DiscoveryCallSubmission = Record<DiscoveryCallField, string>;
+
+type RateLimitEntry = {
+  count: number;
+  resetAt: number;
+};
+
+const rateLimitStore = new Map<string, RateLimitEntry>();
+
+function getClientKey(request: Request) {
+  const forwardedFor = request.headers.get("x-forwarded-for");
+  const realIp = request.headers.get("x-real-ip");
+  return realIp?.trim() || forwardedFor?.split(",")[0]?.trim() || "unknown";
+}
+
+function checkRateLimit(key: string) {
+  const now = Date.now();
+  const current = rateLimitStore.get(key);
+
+  if (!current || current.resetAt <= now) {
+    rateLimitStore.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+    return { allowed: true, retryAfter: 0 };
+  }
+
+  if (current.count >= RATE_LIMIT_MAX_REQUESTS) {
+    return {
+      allowed: false,
+      retryAfter: Math.max(1, Math.ceil((current.resetAt - now) / 1000)),
+    };
+  }
+
+  current.count += 1;
+  return { allowed: true, retryAfter: 0 };
+}
 
 function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, (character) => {
@@ -82,18 +117,32 @@ async function sendNotificationEmail(submission: DiscoveryCallSubmission) {
   });
 
   if (!response.ok) {
-    throw new Error(`Resend returned ${response.status}`);
+    throw new Error("Email provider rejected the notification.");
   }
 }
 
 function getSubmission(body: unknown): DiscoveryCallSubmission | null {
-  if (!body || typeof body !== "object") {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
     return null;
   }
 
+  const input = body as Record<string, unknown>;
+  const limits: Record<DiscoveryCallField, number> = {
+    fullName: 120,
+    companyName: 160,
+    email: 254,
+    phone: 40,
+    website: 2048,
+    industry: 80,
+    volume: 40,
+    preferredDate: 20,
+    preferredTime: 40,
+    notes: 3000,
+  };
+
   const values = Object.fromEntries(
     fields.map((field) => {
-      const value = (body as Record<string, unknown>)[field];
+      const value = input[field];
       return [field, typeof value === "string" ? value.trim() : ""];
     })
   ) as DiscoveryCallSubmission;
@@ -103,7 +152,8 @@ function getSubmission(body: unknown): DiscoveryCallSubmission | null {
     !values.companyName ||
     !values.phone ||
     !values.industry ||
-    !/^\S+@\S+\.\S+$/.test(values.email)
+    !/^\S+@\S+\.\S+$/.test(values.email) ||
+    fields.some((field) => values[field].length > limits[field])
   ) {
     return null;
   }
@@ -112,10 +162,34 @@ function getSubmission(body: unknown): DiscoveryCallSubmission | null {
 }
 
 export async function POST(request: Request) {
+  const rateLimit = checkRateLimit(getClientKey(request));
+
+  if (!rateLimit.allowed) {
+    return Response.json(
+      { error: "Too many requests. Please try again later." },
+      {
+        status: 429,
+        headers: {
+          "Retry-After": String(rateLimit.retryAfter),
+          "Cache-Control": "no-store",
+        },
+      }
+    );
+  }
+
+  const contentLength = Number(request.headers.get("content-length") || 0);
+  if (contentLength > MAX_BODY_BYTES) {
+    return Response.json({ error: "Submission is too large." }, { status: 413 });
+  }
+
   let body: unknown;
 
   try {
-    body = await request.json();
+    const rawBody = await request.text();
+    if (new TextEncoder().encode(rawBody).byteLength > MAX_BODY_BYTES) {
+      return Response.json({ error: "Submission is too large." }, { status: 413 });
+    }
+    body = JSON.parse(rawBody);
   } catch {
     return Response.json({ error: "Invalid submission." }, { status: 400 });
   }
@@ -126,6 +200,13 @@ export async function POST(request: Request) {
     return Response.json(
       { error: "Please complete all required fields with a valid email address." },
       { status: 400 }
+    );
+  }
+
+  if (!GOOGLE_SHEETS_WEBHOOK_URL || !process.env.RESEND_API_KEY || !process.env.RESEND_FROM_EMAIL) {
+    return Response.json(
+      { error: "The submission service is temporarily unavailable." },
+      { status: 503 }
     );
   }
 
@@ -145,15 +226,15 @@ export async function POST(request: Request) {
     ]);
 
     if (!sheetsResponse.ok) {
-      throw new Error(`Google Sheets webhook returned ${sheetsResponse.status}`);
+      throw new Error("Google Sheets rejected the submission.");
     }
-  } catch (error) {
-    console.error("Discovery call submission failed", error);
+  } catch {
+    console.error("Discovery call submission failed.");
     return Response.json(
       { error: "We couldn't submit your request. Please try again." },
       { status: 502 }
     );
   }
 
-  return Response.json({ success: true });
+  return Response.json({ success: true }, { headers: { "Cache-Control": "no-store" } });
 }

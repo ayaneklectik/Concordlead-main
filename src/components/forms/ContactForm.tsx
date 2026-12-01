@@ -21,20 +21,26 @@ export function ContactForm() {
 
     const form = e.currentTarget;
     const formData = new FormData(form);
-    const response = await fetch("/api/discovery-call", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(Object.fromEntries(formData)),
-    });
 
-    if (response.ok) {
+    try {
+      const response = await fetch("/api/discovery-call", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.fromEntries(formData)),
+      });
+
+      if (!response.ok) {
+        const result = (await response.json().catch(() => null)) as { error?: string } | null;
+        setError(result?.error ?? "We couldn't submit your request. Please try again.");
+        return;
+      }
+
       setSubmitted(true);
-    } else {
-      const result = (await response.json().catch(() => null)) as { error?: string } | null;
-      setError(result?.error ?? "We couldn't submit your request. Please try again.");
+    } catch {
+      setError("A network error occurred. Please check your connection and try again.");
+    } finally {
+      setLoading(false);
     }
-
-    setLoading(false);
   };
 
   if (submitted) {
